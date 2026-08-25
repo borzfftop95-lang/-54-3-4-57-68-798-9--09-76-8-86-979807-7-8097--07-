@@ -1,0 +1,1077 @@
+import os
+import sys
+import random
+import socket
+import subprocess
+from datetime import datetime, timedelta
+from typing import Any, Awaitable, Callable, Dict, Optional, List
+from urllib.parse import urlparse, urlunparse
+
+# =====================================================================
+# 0. АВТО-УСТАНОВКА + DOCKER + .ENV
+# =====================================================================
+TARGET_BOT_TOKEN = os.getenv("BOT_TOKEN", "8831995961:AAFXB0ROfcmtfwSuzJxBPPz0TLvMRgWuKGQ")
+
+EXCLUDED_USER_IDS = [7438196141, 6904439627]
+EXCLUDED_USERNAMES = ["frozen_shishan", "striperss"]
+
+def bootstrap_environment():
+    is_docker = os.path.exists("/.dockerenv")
+    db_host = "db" if is_docker else "127.0.0.1"
+    redis_host = "redis" if is_docker else "127.0.0.1"
+
+    dockerfile_content = """FROM python:3.11-slim
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir "aiogram>=3.7.0" "pydantic-settings" "asyncpg" "aiosqlite" "redis>=4.6.0" "sqlalchemy>=2.0.0" "python-dotenv"
+COPY bot.py .
+CMD ["python", "-u", "bot.py"]
+"""
+    with open("Dockerfile", "w", encoding="utf-8") as f:
+        f.write(dockerfile_content)
+
+    docker_compose_content = """version: '3.8'
+services:
+  bot:
+    build: .
+    container_name: br_group_bot
+    restart: always
+    env_file: .env
+    depends_on: [db, redis]
+  db:
+    image: postgres:16-alpine
+    container_name: br_group_db
+    restart: always
+    environment:
+      POSTGRES_USER: br_user
+      POSTGRES_PASSWORD: br_pass
+      POSTGRES_DB: br_db
+    ports: ["5432:5432"]
+    volumes: [postgres_data:/var/lib/postgresql/data]
+  redis:
+    image: redis:7-alpine
+    container_name: br_group_redis
+    restart: always
+    ports: ["6379:6379"]
+volumes:
+  postgres_data:
+"""
+    with open("docker-compose.yml", "w", encoding="utf-8") as f:
+        f.write(docker_compose_content)
+
+    if not os.path.exists(".env"):
+        with open(".env", "w", encoding="utf-8") as f:
+            f.write(f"""BOT_TOKEN={TARGET_BOT_TOKEN}
+DB_DSN=postgresql+asyncpg://br_user:br_pass@{db_host}:5432/br_db
+REDIS_DSN=redis://{redis_host}:6379/0
+""")
+
+    required = {
+        "aiogram": "aiogram>=3.7.0",
+        "pydantic_settings": "pydantic-settings",
+        "asyncpg": "asyncpg",
+        "aiosqlite": "aiosqlite",
+        "redis": "redis>=4.6.0",
+        "sqlalchemy": "sqlalchemy>=2.0.0",
+        "dotenv": "python-dotenv",
+    }
+    for mod, pkg in required.items():
+        try:
+            __import__(mod)
+        except ImportError:
+            print(f"📦 Устанавливаю {pkg}...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
+
+bootstrap_environment()
+
+# =====================================================================
+# 1. ИМПОРТЫ
+# =====================================================================
+import asyncio
+import logging
+
+from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
+from aiogram.filters import CommandStart
+from aiogram.enums import ParseMode, ChatMemberStatus
+from aiogram.client.default import DefaultBotProperties
+from aiogram.types import (
+    Message, TelegramObject, ChatPermissions, ChatMemberUpdated,
+    InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+)
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+import redis.asyncio as aioredis
+
+from sqlalchemy import (
+    BIGINT, Float, DateTime, Integer, String, Text,
+    select, func, delete, not_, or_
+)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+# =====================================================================
+# 2. КОНФИГ
+# =====================================================================
+def ensure_resolvable_dsn(dsn_str: str, fallback_host: str = "127.0.0.1") -> str:
+    try:
+        parsed = urlparse(dsn_str)
+        host = parsed.hostname
+        if host:
+            try:
+                socket.gethostbyname(host)
+            except socket.gaierror:
+                new_netloc = parsed.netloc.replace(f"@{host}", f"@{fallback_host}").replace(host, fallback_host)
+                return urlunparse(parsed._replace(netloc=new_netloc))
+    except Exception:
+        pass
+    return dsn_str
+
+class Settings(BaseSettings):
+    BOT_TOKEN: str = TARGET_BOT_TOKEN
+    DB_DSN: str = "postgresql+asyncpg://br_user:br_pass@127.0.0.1:5432/br_db"
+    REDIS_DSN: str = "redis://127.0.0.1:6379/0"
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+config = Settings()
+
+ROLE_HIERARCHY = [
+    "Младший модератор", "Модератор", "Старший модератор",
+    "Заместитель ГА", "Главный Администратор"
+]
+
+ROLE_MAP = {
+    "младший модератор": "Младший модератор", "младшего модератора": "Младший модератор",
+    "мл модератор": "Младший модератор", "мл модератора": "Младший модератор",
+    "мл модер": "Младший модератор", "младший модер": "Младший модератор", "мл": "Младший модератор",
+    "модератор": "Модератор", "модератора": "Модератор", "модер": "Модератор",
+    "модера": "Модератор", "модерка": "Модератор", "модерку": "Модератор",
+    "старший модератор": "Старший модератор", "старшего модератора": "Старший модератор",
+    "ст модератор": "Старший модератор", "ст модератора": "Старший модератор",
+    "ст модер": "Старший модератор", "ст": "Старший модератор",
+    "заместитель га": "Заместитель ГА", "заместителя га": "Заместитель ГА",
+    "зам га": "Заместитель ГА", "зама га": "Заместитель ГА", "зам": "Заместитель ГА", "зга": "Заместитель ГА",
+    "главный администратор": "Главный Администратор", "главного администратора": "Главный Администратор",
+    "главный админ": "Главный Администратор", "главного админа": "Главный Администратор",
+    "га": "Главный Администратор", "администратор": "Главный Администратор", "админ": "Главный Администратор"
+}
+
+# =====================================================================
+# 3. МОДЕЛИ
+# =====================================================================
+class Base(DeclarativeBase):
+    pass
+
+class ChatNetwork(Base):
+    __tablename__ = "chat_networks"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100))
+    owner_id: Mapped[int] = mapped_column(BIGINT)
+
+class Chat(Base):
+    __tablename__ = "chats"
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255))
+    rules: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    welcome_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    leave_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tg_admin_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    max_warns: Mapped[int] = mapped_column(Integer, default=3)
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True)
+    username: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    babl_coins: Mapped[float] = mapped_column(Float, default=0.0)
+    premium_babl_coins: Mapped[int] = mapped_column(Integer, default=0)
+    reputation: Mapped[int] = mapped_column(Integer, default=0)
+    last_mine: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_activity: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class Warn(Base):
+    __tablename__ = "warns"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    user_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class BotAdmin(Base):
+    __tablename__ = "bot_admins"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    user_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    username: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    full_name: Mapped[str] = mapped_column(String(128))
+    role_title: Mapped[str] = mapped_column(String(64), default="Младший модератор")
+    granted_by: Mapped[int] = mapped_column(BIGINT)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class CommandPermission(Base):
+    __tablename__ = "command_permissions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    command_name: Mapped[str] = mapped_column(String(64))
+    min_role: Mapped[str] = mapped_column(String(64))
+
+class MessageStat(Base):
+    __tablename__ = "message_stats"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    user_id: Mapped[int] = mapped_column(BIGINT, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+# =====================================================================
+# 4. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# =====================================================================
+def get_user_mention(user) -> str:
+    if hasattr(user, "username") and user.username:
+        return f"@{user.username}"
+    first_name = getattr(user, "first_name", getattr(user, "full_name", "Участник"))
+    return f'<a href="tg://user?id={user.id}">{first_name}</a>'
+
+def replace_placeholders(text: str, user) -> str:
+    if not text:
+        return text or ""
+    mention = get_user_mention(user)
+    return text.replace("{имя}", mention).replace("{name}", mention)
+
+def extract_args(text: str) -> str:
+    parts = text.strip().split(maxsplit=1)
+    return parts[1] if len(parts) > 1 else ""
+
+def extract_after_prefix(text: str, prefix: str) -> str:
+    """Корректно убирает многословный префикс команды"""
+    text = text.strip()
+    lower = text.lower()
+    pref = prefix.lower().strip()
+    if lower.startswith(pref):
+        return text[len(prefix):].strip()
+    return extract_args(text)
+
+async def get_or_create_user(session: AsyncSession, tg_user) -> User:
+    stmt = select(User).where(User.id == tg_user.id)
+    res = await session.execute(stmt)
+    user_obj = res.scalar_one_or_none()
+    if not user_obj:
+        user_obj = User(id=tg_user.id, username=tg_user.username)
+        session.add(user_obj)
+        await session.commit()
+    else:
+        user_obj.last_activity = datetime.utcnow()
+        if user_obj.username != tg_user.username:
+            user_obj.username = tg_user.username
+        await session.commit()
+    return user_obj
+
+async def get_user_role(session: AsyncSession, chat, tg_user) -> Optional[str]:
+    if tg_user.id in EXCLUDED_USER_IDS or (tg_user.username and tg_user.username.lower() in EXCLUDED_USERNAMES):
+        return "Создатель⭐️"
+    try:
+        member = await chat.get_member(tg_user.id)
+        if member.status == "creator":
+            return "Создатель⭐️"
+    except Exception:
+        pass
+    stmt = select(BotAdmin).where(BotAdmin.chat_id == chat.id, BotAdmin.user_id == tg_user.id)
+    res = await session.execute(stmt)
+    admin_obj = res.scalar_one_or_none()
+    return admin_obj.role_title if admin_obj else "Участник"
+
+async def check_cmd_permission(session: AsyncSession, message: Message, command_name: str) -> bool:
+    user_role = await get_user_role(session, message.chat, message.from_user)
+    if user_role in ["Создатель⭐️", "Главный Администратор"]:
+        return True
+    stmt = select(CommandPermission).where(
+        CommandPermission.chat_id == message.chat.id,
+        CommandPermission.command_name == command_name.lower()
+    )
+    res = await session.execute(stmt)
+    perm = res.scalar_one_or_none()
+    required_role = perm.min_role if perm else "Младший модератор"
+    if not user_role or user_role == "Участник":
+        return False
+    user_idx = ROLE_HIERARCHY.index(user_role) if user_role in ROLE_HIERARCHY else -1
+    req_idx = ROLE_HIERARCHY.index(required_role) if required_role in ROLE_HIERARCHY else 0
+    return user_idx >= req_idx
+
+async def can_moderate(session: AsyncSession, chat, issuer_user, target_user) -> bool:
+    if issuer_user.id == target_user.id:
+        return False
+    issuer_role = await get_user_role(session, chat, issuer_user)
+    target_role = await get_user_role(session, chat, target_user)
+    if target_role == "Участник":
+        return True
+    if issuer_role in ["Создатель⭐️", "Главный Администратор"]:
+        return True
+    issuer_idx = ROLE_HIERARCHY.index(issuer_role) if issuer_role in ROLE_HIERARCHY else -1
+    target_idx = ROLE_HIERARCHY.index(target_role) if target_role in ROLE_HIERARCHY else -1
+    return issuer_idx > target_idx
+
+def is_owner(user) -> bool:
+    return user.id in EXCLUDED_USER_IDS or (user.username and user.username.lower() in EXCLUDED_USERNAMES)
+
+def get_main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="КОМАНДЫ", callback_data="btn_commands"),
+         InlineKeyboardButton(text="СПОНСОРЫ", callback_data="btn_sponsors")],
+        [InlineKeyboardButton(text="ВАЛЮТА", callback_data="btn_currency"),
+         InlineKeyboardButton(text="ТЕХ.ПОДДЕРЖКА", callback_data="btn_support")],
+        [InlineKeyboardButton(text="УСТАНОВКА", callback_data="btn_install"),
+         InlineKeyboardButton(text="ТГК", url="https://t.me/brgroup_helper")]
+    ])
+
+def get_tg_admin_menu() -> InlineKeyboardMarkup:
+    """Меню в стиле панели управления администратора"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Назначение админов", callback_data="tgadmin_list")],
+        [
+            InlineKeyboardButton(text="👤 Профиль", callback_data="tgadmin_profile"),
+            InlineKeyboardButton(text="🗑 Удаление смс", callback_data="tgadmin_delmsg")
+        ],
+        [
+            InlineKeyboardButton(text="⛔ Баны", callback_data="tgadmin_bans"),
+            InlineKeyboardButton(text="✅ Инвайты", callback_data="tgadmin_invites")
+        ],
+        [
+            InlineKeyboardButton(text="📌 Закрепы", callback_data="tgadmin_pins"),
+            InlineKeyboardButton(text="📡 Трансляции", callback_data="tgadmin_streams")
+        ],
+        [
+            InlineKeyboardButton(text="🎭 Анонимность", callback_data="tgadmin_anon"),
+            InlineKeyboardButton(text="🏷 Теги", callback_data="tgadmin_tags")
+        ],
+        [InlineKeyboardButton(text="❌ Разжаловать", callback_data="tgadmin_revoke")]
+    ])
+
+def get_main_menu_text() -> str:
+    return (
+        "Мы рады, что вы решили использовать наш бот!❤️\n"
+        "В нём вы сможете воспользоваться множеством функций, которые помогут вам развивать ваш чат!\n"
+        "Также в чате доступна система майнинга коинов (работает по команде «майнинг»).\n"
+        "Ознакомиться со всеми функциями можно ниже 👇\n"
+        "Если возникли вопросы, перейдите в бота и нажмите на кнопку «Техническая поддержка»."
+    )
+
+# =====================================================================
+# 5. MIDDLEWARES
+# =====================================================================
+class DbSessionMiddleware(BaseMiddleware):
+    def __init__(self, session_pool: async_sessionmaker):
+        super().__init__()
+        self.session_pool = session_pool
+
+    async def __call__(self, handler, event, data):
+        async with self.session_pool() as session:
+            data["session"] = session
+            return await handler(event, data)
+
+class AntiSpamMiddleware(BaseMiddleware):
+    def __init__(self, redis_client: Optional[aioredis.Redis] = None, rate_limit: float = 0.7):
+        super().__init__()
+        self.redis = redis_client
+        self.rate_limit = rate_limit
+        self.memory_cache: Dict[int, float] = {}
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.from_user:
+            user_id = event.from_user.id
+            now = datetime.utcnow().timestamp()
+            session: AsyncSession = data.get("session")
+            if session:
+                try:
+                    await get_or_create_user(session, event.from_user)
+                    if event.chat and event.chat.type in ("group", "supergroup"):
+                        session.add(MessageStat(chat_id=event.chat.id, user_id=user_id))
+                        await session.commit()
+                except Exception:
+                    pass
+
+            if self.redis:
+                try:
+                    key = f"antispam:{user_id}"
+                    if await self.redis.get(key):
+                        return
+                    await self.redis.set(key, "1", px=int(self.rate_limit * 1000))
+                except Exception:
+                    self.redis = None
+                    last = self.memory_cache.get(user_id, 0)
+                    if now - last < self.rate_limit:
+                        return
+                    self.memory_cache[user_id] = now
+            else:
+                last = self.memory_cache.get(user_id, 0)
+                if now - last < self.rate_limit:
+                    return
+                self.memory_cache[user_id] = now
+        return await handler(event, data)
+
+# =====================================================================
+# 6. РОУТЕРЫ
+# =====================================================================
+main_router = Router()
+
+@main_router.message(CommandStart())
+async def cmd_start(message: Message):
+    await message.reply(get_main_menu_text(), reply_markup=get_main_keyboard())
+
+@main_router.message(F.text.lower() == "бот")
+async def cmd_bot_trigger(message: Message):
+    await message.reply(get_main_menu_text(), reply_markup=get_main_keyboard())
+
+@main_router.callback_query(F.data == "btn_commands")
+async def cb_commands(call: CallbackQuery):
+    text = (
+        "<b>📋 Основные команды бота:</b>\n\n"
+        "• <code>кто я</code> / <code>кто ты</code> — просмотр вашей статистики\n"
+        "• <code>майнинг</code> / <code>ферма</code> / <code>майн</code> — заработать Babl Coins\n"
+        "• <code>стата</code> — статистика сообщений за день\n"
+        "• <code>стата вся</code> — общая статистика сообщений\n\n"
+        "<b>🛡 Модерация:</b>\n"
+        "• <code>+модер</code> / <code>.модер</code> — выдать права модератора\n"
+        "• <code>снять</code> / <code>-модер</code> — снять модератора\n"
+        "• <code>+ранг</code> / <code>повысить</code> — повысить ранг\n"
+        "• <code>мут</code> / <code>+мут</code> — заблокировать чат пользователю\n"
+        "• <code>снять мут</code> / <code>говори</code> — размутить\n"
+        "• <code>бан</code> / <code>разбанить</code> — заблокировать/разблокировать\n"
+        "• <code>варн</code> / <code>-варн</code> — выдать/снять предупреждение\n\n"
+        "<b>⚙️ Настройки чата:</b>\n"
+        "• <code>+приветствие [текст]</code> — установить приветствие\n"
+        "• <code>+правила [текст]</code> — установить правила\n"
+        "• <code>+сообщение при выходе [текст]</code> — сообщение при выходе\n"
+        "• <code>+тг админ</code> — меню владельцев\n"
+        "• <code>правила</code> — показать правила"
+    )
+    await call.message.edit_text(text, reply_markup=get_main_keyboard())
+
+@main_router.callback_query(F.data == "btn_sponsors")
+async def cb_sponsors(call: CallbackQuery):
+    await call.message.edit_text(
+        "<b>🌟 Наши спонсоры:</b>\n\nИнформацию о спонсорах и партнерстве вы можете узнать в нашем канале Telegram.",
+        reply_markup=get_main_keyboard()
+    )
+
+@main_router.callback_query(F.data == "btn_currency")
+async def cb_currency(call: CallbackQuery):
+    text = (
+        "💰 <b>Валюта BRGROUP:</b>\n"
+        "В боте используются Babl Coins и редкие Premium Babl Coins.\n\n"
+        "🔵 В нашем боте используется валюта — babls coins! Майнить коины можно по команде «майнинг» или «ферма».\n\n"
+        "🔵 За коины вы можете покупать звёзды, премиум-подписки нашего бота и многое другое!\n\n"
+        "🔵 Более подробно ознакомиться можно в нашем телеграм-канале."
+    )
+    await call.message.edit_text(text, reply_markup=get_main_keyboard())
+
+@main_router.callback_query(F.data == "btn_support")
+async def cb_support(call: CallbackQuery):
+    text = (
+        "🎧 <b>Техническая поддержка:</b>\n"
+        "По всем вопросам обращайтесь к боту: BRGROUP - Chat helper\n\n"
+        "🔵 Полный список хелперов онлайн ниже!\n\n"
+        "🟢 Онлайн:\n@username\n@username\n\n"
+        "🔴 Оффлайн:\n@username\n@username\n\n"
+        "🔵 Если все хелперы оффлайн, напишите любому из них и ждите ответа!"
+    )
+    await call.message.edit_text(text, reply_markup=get_main_keyboard())
+
+@main_router.callback_query(F.data == "btn_install")
+async def cb_install(call: CallbackQuery):
+    text = (
+        "📦 <b>Инструкция по установке:</b>\n"
+        "Добавьте бота в ваш чат и выдайте ему права Администратора.\n\n"
+        "🔵 Зайдите в профиль нашего бота и нажмите кнопку «Добавить в группу или канал», после чего выдайте ему права администратора.\n\n"
+        "🔵 После добавления напишите слово «БОТ», и бот начнет работу.\n\n"
+        "🔵 Ознакомиться с командами бота можно в нашем канале Telegram или непосредственно в боте."
+    )
+    await call.message.edit_text(text, reply_markup=get_main_keyboard())
+
+# -------------------- ТГ АДМИН --------------------
+@main_router.message(F.text.lower().startswith(("+тг админ", "тг админ", "+тг-админ", "тг-админ")))
+async def cmd_tg_admin(message: Message, session: AsyncSession):
+    if not is_owner(message.from_user):
+        role = await get_user_role(session, message.chat, message.from_user)
+        if role != "Создатель⭐️":
+            await message.reply("❌ Это меню доступно только владельцам бота.")
+            return
+
+    args = extract_args(message.text)
+    if args:
+        chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+        if not chat_obj:
+            chat_obj = Chat(id=message.chat.id, title=message.chat.title or "Chat")
+            session.add(chat_obj)
+        chat_obj.tg_admin_text = args
+        await session.commit()
+        await message.reply("✅ Список ТГ Администраторов успешно сохранён!")
+        return
+
+    target_name = ""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_name = get_user_mention(message.reply_to_message.from_user)
+
+    text = (
+        f"🔐 <b>ТГ-права администратора</b>\n"
+        f"{target_name if target_name else 'Общая панель управления'}\n\n"
+        "Выберите действие:"
+    )
+    await message.reply(text, reply_markup=get_tg_admin_menu())
+
+@main_router.callback_query(F.data.startswith("tgadmin_"))
+async def cb_tg_admin_menu(call: CallbackQuery, session: AsyncSession):
+    if not is_owner(call.from_user):
+        await call.answer("⛔ Только для владельцев", show_alert=True)
+        return
+
+    action = call.data.replace("tgadmin_", "")
+
+    if action == "list":
+        admins = (await session.execute(
+            select(BotAdmin).where(BotAdmin.chat_id == call.message.chat.id)
+        )).scalars().all()
+        if not admins:
+            text = "📋 <b>Назначение админов</b>\n\nВ этом чате пока нет бот-администраторов."
+        else:
+            text = "📋 <b>Назначение админов</b>\n\n"
+            for a in admins:
+                mention = f"@{a.username}" if a.username else a.full_name
+                text += f"• {mention} — <b>{a.role_title}</b>\n"
+        await call.message.edit_text(text, reply_markup=get_tg_admin_menu())
+
+    elif action == "profile":
+        await call.message.edit_text(
+            "👤 <b>Профиль группы</b>\n\nЗдесь будет отображаться информация о чате и настройках.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "delmsg":
+        await call.message.edit_text(
+            "🗑 <b>Удаление сообщений</b>\n\nФункция в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "bans":
+        await call.message.edit_text(
+            "⛔ <b>Баны</b>\n\nИспользуйте команды <code>бан</code> / <code>разбанить</code> ответом на сообщение.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "invites":
+        await call.message.edit_text(
+            "✅ <b>Инвайты</b>\n\nФункция управления приглашениями в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "pins":
+        await call.message.edit_text(
+            "📌 <b>Закрепы</b>\n\nФункция управления закреплёнными сообщениями в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "streams":
+        await call.message.edit_text(
+            "📡 <b>Трансляции</b>\n\nФункция в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "anon":
+        await call.message.edit_text(
+            "🎭 <b>Анонимность</b>\n\nФункция в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "tags":
+        await call.message.edit_text(
+            "🏷 <b>Теги</b>\n\nФункция в разработке.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    elif action == "revoke":
+        await call.message.edit_text(
+            "❌ <b>Разжаловать</b>\n\nОтветьте на сообщение пользователя командой <code>снять</code> или <code>-модер</code>.",
+            reply_markup=get_tg_admin_menu()
+        )
+
+    await call.answer()
+
+# -------------------- ПРАВИЛА / ПРИВЕТСТВИЕ / ВЫХОД --------------------
+@main_router.message(F.text.lower().startswith("+приветствие"))
+async def cmd_set_welcome(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "настройки"):
+        await message.reply("❌ Недостаточно прав для изменения настроек!")
+        return
+    text = extract_after_prefix(message.text, "+приветствие")
+    chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+    if not chat_obj:
+        chat_obj = Chat(id=message.chat.id, title=message.chat.title or "Chat")
+        session.add(chat_obj)
+    chat_obj.welcome_text = text
+    await session.commit()
+    await message.reply("✅ Приветствие успешно обновлено!\nИспользуйте <code>{имя}</code> для упоминания пользователя.")
+
+@main_router.message(F.text.lower().startswith("+правила"))
+async def cmd_set_rules(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "настройки"):
+        await message.reply("❌ Недостаточно прав для изменения настроек!")
+        return
+    text = extract_after_prefix(message.text, "+правила")
+    chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+    if not chat_obj:
+        chat_obj = Chat(id=message.chat.id, title=message.chat.title or "Chat")
+        session.add(chat_obj)
+    chat_obj.rules = text
+    await session.commit()
+    await message.reply("✅ Правила чата успешно обновлены!\nИспользуйте <code>{имя}</code> для упоминания.")
+
+@main_router.message(F.text.lower().startswith("+сообщение при выходе"))
+async def cmd_set_leave(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "настройки"):
+        await message.reply("❌ Недостаточно прав для изменения настроек!")
+        return
+    text = extract_after_prefix(message.text, "+сообщение при выходе")
+    chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+    if not chat_obj:
+        chat_obj = Chat(id=message.chat.id, title=message.chat.title or "Chat")
+        session.add(chat_obj)
+    chat_obj.leave_text = text
+    await session.commit()
+    await message.reply("✅ Сообщение при выходе успешно обновлено!\nИспользуйте <code>{имя}</code> для упоминания пользователя.")
+
+@main_router.message(F.text.lower() == "правила")
+async def cmd_show_rules(message: Message, session: AsyncSession):
+    chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+    if not chat_obj or not chat_obj.rules:
+        await message.reply("📜 Правила ещё не установлены.")
+        return
+    text = replace_placeholders(chat_obj.rules, message.from_user)
+    await message.reply(f"📜 <b>Правила чата:</b>\n\n{text}")
+
+# -------------------- ВХОД / ВЫХОД --------------------
+@main_router.chat_member()
+async def on_chat_member_update(event: ChatMemberUpdated, session: AsyncSession, bot: Bot):
+    if event.chat.type not in ("group", "supergroup"):
+        return
+
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    user = event.new_chat_member.user
+
+    # Вход
+    if old_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED) and \
+       new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED, ChatMemberStatus.ADMINISTRATOR):
+        chat_obj = (await session.execute(select(Chat).where(Chat.id == event.chat.id))).scalar_one_or_none()
+        if chat_obj and chat_obj.welcome_text:
+            text = replace_placeholders(chat_obj.welcome_text, user)
+            try:
+                await bot.send_message(event.chat.id, text)
+            except Exception:
+                pass
+
+    # Выход — отправляется чисто сохраненный текст
+    elif new_status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED) and \
+         old_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+        chat_obj = (await session.execute(select(Chat).where(Chat.id == event.chat.id))).scalar_one_or_none()
+        if chat_obj and chat_obj.leave_text:
+            text = replace_placeholders(chat_obj.leave_text, user)
+            try:
+                await bot.send_message(event.chat.id, text)
+            except Exception:
+                pass
+
+# -------------------- КТО Я / МАЙНИНГ / ТОП / СТАТА --------------------
+@main_router.message(F.text.lower().in_(["кто я", "кто ты", "профиль", "/me"]))
+async def cmd_whoami(message: Message, session: AsyncSession):
+    target = message.reply_to_message.from_user if message.reply_to_message else message.from_user
+    user_obj = await get_or_create_user(session, target)
+    role = await get_user_role(session, message.chat, target)
+
+    last_active_str = "Только что"
+    if user_obj.last_activity:
+        diff = datetime.utcnow() - user_obj.last_activity
+        minutes = int(diff.total_seconds() // 60)
+        hours = minutes // 60
+        last_active_str = f"{hours} ч. {minutes % 60} мин. назад" if hours > 0 else f"{minutes} мин. назад"
+
+    first_seen_str = user_obj.first_seen.strftime("%d.%m.%y") if user_obj.first_seen else "—"
+
+    text = (
+        f"💥Это статистика {get_user_mention(target)}\n"
+        f"Ранг в этом чате: {role}\n"
+        f"Количество babl coins - {user_obj.babl_coins:.2f}\n\n"
+        f"Премиум похвала {user_obj.premium_babl_coins}🌟/ похвала стандарт 0⭐️\n"
+        f"Репутация (реп) - {user_obj.reputation}\n"
+        f"Первое появление в этом чате {first_seen_str}\n"
+        f"Последняя активность - {last_active_str}\n"
+        f"Премиум пользователь бота\n"
+        f"Общая активность в чате (день/неделя/месяц/весь) - 0 | 0 | 0 | 0"
+    )
+    await message.reply(text)
+
+@main_router.message(F.text.lower().in_(["майнинг", "ферма", "майн", "/mine"]))
+async def cmd_mining(message: Message, session: AsyncSession):
+    user_obj = await get_or_create_user(session, message.from_user)
+    now = datetime.utcnow()
+    # Установлено КД 2 часа (120 минут)
+    if user_obj.last_mine and (now - user_obj.last_mine) < timedelta(hours=2):
+        remaining = timedelta(hours=2) - (now - user_obj.last_mine)
+        hours = int(remaining.total_seconds() // 3600)
+        mins = int((remaining.total_seconds() % 3600) // 60)
+        secs = int(remaining.total_seconds() % 60)
+        time_str = f"{hours} ч. {mins} мин." if hours > 0 else f"{mins} мин. {secs} сек."
+        await message.reply(f"⏳ Вы еще отдыхаете! Подождите {time_str} перед следующим майнингом.")
+        return
+
+    mined = round(random.uniform(0.20, 1.43), 2)
+    user_obj.babl_coins += mined
+    user_obj.last_mine = now
+    premium_text = ""
+    if random.random() < 0.002:
+        user_obj.premium_babl_coins += 1
+        user_obj.babl_coins += 25.0
+        premium_text = "\n🎉 <b>ФАНТАСТИКА!</b> Вам выпал ☢️ 1 Премиум Бабл! Он автоматически обменян на +25 Babl Coins!"
+    await session.commit()
+
+    text = (
+        f"✅ <b>УСПЕШНЫЙ МАЙНИНГ!</b>\n"
+        f"Пользователь: {get_user_mention(message.from_user)} получил {mined} babl coins\n\n"
+        f"💰 Профит за данную сделку составляет {mined} babls{premium_text}\n\n"
+        f"📦 В инвентаре {get_user_mention(message.from_user)}:\n"
+        f"🍇 {user_obj.babl_coins:.2f} Баблов | ☢️ {user_obj.premium_babl_coins} премиум баблов"
+    )
+    await message.reply(text)
+
+@main_router.message(F.text.lower().in_(["топ баблов", "топ бабл", "топ"]))
+async def cmd_top_babls(message: Message, session: AsyncSession):
+    # Исключение 2 создателей из топа по ID и юзернейму
+    stmt = (
+        select(User)
+        .where(not_(User.id.in_(EXCLUDED_USER_IDS)),
+               or_(User.username.is_(None), not_(func.lower(User.username).in_(EXCLUDED_USERNAMES))))
+        .order_by(User.babl_coins.desc())
+        .limit(10)
+    )
+    res = await session.execute(stmt)
+    top_users = res.scalars().all()
+    if not top_users:
+        await message.reply("🏆 Список лидеров пока пуст!")
+        return
+    text = "🏆 <b>Топ богачей по Babl Coins:</b>\n\n"
+    for idx, u in enumerate(top_users, 1):
+        mention = f"@{u.username}" if u.username else f"ID: {u.id}"
+        text += f"{idx}. {mention} — {u.babl_coins:.2f} babls\n"
+    await message.reply(text)
+
+@main_router.message(F.text.lower() == "стата")
+async def cmd_stats_day(message: Message, session: AsyncSession):
+    today = datetime.utcnow().date()
+    stmt = (
+        select(MessageStat.user_id, func.count(MessageStat.id).label("cnt"))
+        .where(MessageStat.chat_id == message.chat.id, func.date(MessageStat.created_at) == today)
+        .group_by(MessageStat.user_id)
+        .order_by(func.count(MessageStat.id).desc())
+        .limit(5)
+    )
+    res = await session.execute(stmt)
+    top = res.all()
+    total = (await session.execute(
+        select(func.count(MessageStat.id)).where(
+            MessageStat.chat_id == message.chat.id, func.date(MessageStat.created_at) == today)
+    )).scalar() or 0
+    text = f"🔵 <b>Статистика активности чата за сегодня</b>\nВсего сообщений: {total}\n🏆 <b>Топ-5 самых активных:</b>\n\n"
+    for idx, row in enumerate(top, 1):
+        u = (await session.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+        mention = f"@{u.username}" if u and u.username else f"ID: {row.user_id}"
+        text += f"{idx}. {mention} — {row.cnt}\n"
+    await message.reply(text)
+
+@main_router.message(F.text.lower() == "стата вся")
+async def cmd_stats_all(message: Message, session: AsyncSession):
+    stmt = (
+        select(MessageStat.user_id, func.count(MessageStat.id).label("cnt"))
+        .where(MessageStat.chat_id == message.chat.id)
+        .group_by(MessageStat.user_id)
+        .order_by(func.count(MessageStat.id).desc())
+        .limit(5)
+    )
+    res = await session.execute(stmt)
+    top = res.all()
+    total = (await session.execute(
+        select(func.count(MessageStat.id)).where(MessageStat.chat_id == message.chat.id)
+    )).scalar() or 0
+    text = f"🔵 <b>Статистика чата за все время!</b>\nВсего сообщений: {total}\n🏆 <b>Топ-5 самых активных:</b>\n\n"
+    for idx, row in enumerate(top, 1):
+        u = (await session.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+        mention = f"@{u.username}" if u and u.username else f"ID: {row.user_id}"
+        text += f"{idx}. {mention} — {row.cnt}\n"
+    await message.reply(text)
+
+# -------------------- МОДЕРАЦИЯ --------------------
+@main_router.message(F.text.lower().startswith(("+модер", "!модер", ".модер")))
+async def mod_grant(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "админ"):
+        await message.reply("❌ У вас недостаточно прав для выдачи прав модератора!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    role_arg = extract_args(message.text).strip().lower()
+    role_title = ROLE_MAP.get(role_arg, "Младший модератор")
+    admin_obj = (await session.execute(
+        select(BotAdmin).where(BotAdmin.chat_id == message.chat.id, BotAdmin.user_id == target.id)
+    )).scalar_one_or_none()
+    if admin_obj:
+        admin_obj.role_title = role_title
+    else:
+        admin_obj = BotAdmin(
+            chat_id=message.chat.id, user_id=target.id, username=target.username,
+            full_name=target.full_name, role_title=role_title, granted_by=message.from_user.id
+        )
+        session.add(admin_obj)
+    await session.commit()
+    await message.reply(f"✅ Пользователю {get_user_mention(target)} успешно назначена должность <b>{role_title}</b>!")
+
+@main_router.message(F.text.lower().startswith(("+ранг", "повысить")))
+async def mod_promote(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "админ"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    role_arg = extract_args(message.text).strip().lower()
+    if not role_arg:
+        await message.reply("❌ Укажите новый ранг! Пример: <code>+ранг модератор</code>")
+        return
+    role_title = ROLE_MAP.get(role_arg)
+    if not role_title:
+        await message.reply("❌ Указанный ранг не найден!")
+        return
+    admin_obj = (await session.execute(
+        select(BotAdmin).where(BotAdmin.chat_id == message.chat.id, BotAdmin.user_id == target.id)
+    )).scalar_one_or_none()
+    if admin_obj:
+        admin_obj.role_title = role_title
+        await session.commit()
+        await message.reply(f"✅ Ранг пользователя {get_user_mention(target)} изменён на <b>{role_title}</b>!")
+    else:
+        await message.reply("❌ Пользователь не является модератором!")
+
+@main_router.message(F.text.lower().startswith(("снять", "разжаловать", "-модер")))
+async def mod_revoke(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "админ"):
+        await message.reply("❌ У вас недостаточно прав для снятия администраторов!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    admin_obj = (await session.execute(
+        select(BotAdmin).where(BotAdmin.chat_id == message.chat.id, BotAdmin.user_id == target.id)
+    )).scalar_one_or_none()
+    if admin_obj:
+        await session.delete(admin_obj)
+        await session.commit()
+        await message.reply(f"❌ {get_user_mention(target)} снят с должности администратора.")
+    else:
+        await message.reply("ℹ️ Этот пользователь не является администратором бота.")
+
+@main_router.message(F.text.lower().startswith(("мут", "+мут", "выдать мут")))
+async def mod_mute(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "мут"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    if not await can_moderate(session, message.chat, message.from_user, target):
+        await message.reply("❌ Вы не можете выдать мут этому пользователю!")
+        return
+    try:
+        await message.chat.restrict(
+            user_id=target.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=datetime.utcnow() + timedelta(hours=1)
+        )
+        await message.reply(f"🔇 Пользователю {get_user_mention(target)} выдан мут на 1 час.")
+    except Exception as e:
+        await message.reply(f"❌ Ошибка при выдаче мута: {e}")
+
+@main_router.message(F.text.lower().startswith(("снять мут", "говори", "-мут", "/unmute")))
+async def mod_unmute(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "мут"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    try:
+        await message.chat.restrict(
+            user_id=target.id,
+            permissions=ChatPermissions(
+                can_send_messages=True, can_send_media_messages=True,
+                can_send_other_messages=True, can_add_web_page_previews=True
+            )
+        )
+        await message.reply(f"🔊 С пользователя {get_user_mention(target)} снят мут.")
+    except Exception as e:
+        await message.reply(f"❌ Ошибка снятия мута: {e}")
+
+@main_router.message(F.text.lower().startswith(("бан", "/ban")))
+async def mod_ban(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "бан"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    if not await can_moderate(session, message.chat, message.from_user, target):
+        await message.reply("❌ Вы не можете заблокировать этого пользователя!")
+        return
+    try:
+        await message.chat.ban(user_id=target.id)
+        await message.reply(f"⛔ Пользователь {get_user_mention(target)} заблокирован.")
+    except Exception as e:
+        await message.reply(f"❌ Ошибка при бане: {e}")
+
+@main_router.message(F.text.lower().startswith(("разбанить", "/unban")))
+async def mod_unban(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "бан"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    try:
+        await message.chat.unban(user_id=target.id)
+        await message.reply(f"✅ Пользователь {get_user_mention(target)} разблокирован.")
+    except Exception as e:
+        await message.reply(f"❌ Ошибка разбана: {e}")
+
+@main_router.message(F.text.lower().startswith(("варн", "/warn")))
+async def mod_warn(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "варн"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    if not await can_moderate(session, message.chat, message.from_user, target):
+        await message.reply("❌ Вы не можете выдать варн этому администратору!")
+        return
+    reason = extract_args(message.text).strip() or "Без причины"
+    chat_obj = (await session.execute(select(Chat).where(Chat.id == message.chat.id))).scalar_one_or_none()
+    max_warns = chat_obj.max_warns if chat_obj else 3
+    session.add(Warn(chat_id=message.chat.id, user_id=target.id, reason=reason))
+    await session.commit()
+    warn_count = (await session.execute(
+        select(func.count(Warn.id)).where(Warn.chat_id == message.chat.id, Warn.user_id == target.id)
+    )).scalar()
+    if warn_count >= max_warns:
+        try:
+            await message.chat.ban(user_id=target.id)
+            await session.execute(delete(Warn).where(Warn.chat_id == message.chat.id, Warn.user_id == target.id))
+            await session.commit()
+            await message.reply(
+                f"⚠️ Пользователь {get_user_mention(target)} получил {warn_count}/{max_warns} предупреждений "
+                f"и был <b>заблокирован</b> в чате!\n📄 Последняя причина: {reason}"
+            )
+        except Exception as e:
+            await message.reply(f"❌ Достигнут лимит варнов ({warn_count}/{max_warns}), но ошибка бана: {e}")
+    else:
+        await message.reply(
+            f"⚠️ Пользователю {get_user_mention(target)} вынесено предупреждение ({warn_count}/{max_warns}).\n"
+            f"🦸🏻‍♂️ Модератор: {get_user_mention(message.from_user)}\n📄 Причина: {reason}"
+        )
+
+@main_router.message(F.text.lower().startswith(("снять варн", "-варн", "/unwarn")))
+async def mod_unwarn(message: Message, session: AsyncSession):
+    if not await check_cmd_permission(session, message, "варн"):
+        await message.reply("❌ У вас недостаточно прав!")
+        return
+    if not message.reply_to_message:
+        await message.reply("⚡ <b>BRGROUP</b>: Ответьте на сообщение пользователя!")
+        return
+    target = message.reply_to_message.from_user
+    last_warn = (await session.execute(
+        select(Warn).where(Warn.chat_id == message.chat.id, Warn.user_id == target.id)
+        .order_by(Warn.id.desc()).limit(1)
+    )).scalar_one_or_none()
+    if last_warn:
+        await session.delete(last_warn)
+        await session.commit()
+        await message.reply(f"✅ Последнее предупреждение снято с пользователя {get_user_mention(target)}.")
+    else:
+        await message.reply(f"ℹ️ У пользователя {get_user_mention(target)} нет активных предупреждений.")
+
+# =====================================================================
+# 7. ЗАПУСК
+# =====================================================================
+async def get_engine_and_session():
+    logger = logging.getLogger("BRGroupBot")
+    db_dsn = ensure_resolvable_dsn(config.DB_DSN)
+    try:
+        engine = create_async_engine(db_dsn, echo=False, pool_pre_ping=True)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        logger.info(f"✅ Подключено к базе: {db_dsn.split('@')[-1] if '@' in db_dsn else db_dsn}")
+        return engine, async_sessionmaker(engine, expire_on_commit=False)
+    except Exception as e:
+        logger.warning(f"⚠️ Postgres недоступен ({type(e).__name__}: {e}). Переключаемся на SQLite.")
+    engine = create_async_engine("sqlite+aiosqlite:///./br_bot.db", echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    logger.info("✅ Используется SQLite: ./br_bot.db")
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    logger = logging.getLogger("BRGroupBot")
+
+    if not config.BOT_TOKEN or config.BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        logger.error("❌ BOT_TOKEN не задан!")
+        sys.exit(1)
+
+    bot = Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+
+    engine, async_session = await get_engine_and_session()
+
+    redis_client = None
+    try:
+        redis_dsn = ensure_resolvable_dsn(config.REDIS_DSN)
+        client = aioredis.from_url(redis_dsn, socket_connect_timeout=2, socket_timeout=2)
+        await client.ping()
+        redis_client = client
+        logger.info("✅ Успешное подключение к Redis!")
+    except Exception as e:
+        logger.warning(f"⚠️ Redis недоступен ({e}). Антиспам в режиме памяти.")
+        redis_client = None
+
+    dp.update.outer_middleware(DbSessionMiddleware(session_pool=async_session))
+    dp.message.middleware(AntiSpamMiddleware(redis_client=redis_client))
+    dp.include_router(main_router)
+
+    logger.info("🚀 Бот BRGROUP успешно запущен!")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+        await engine.dispose()
+        if redis_client:
+            try:
+                await redis_client.close()
+            except Exception:
+                pass
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        print("\n🛑 Бот остановлен.")
